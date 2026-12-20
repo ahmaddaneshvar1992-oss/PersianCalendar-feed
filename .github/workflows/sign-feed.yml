@@ -1,0 +1,90 @@
+name: Sign feed files (Ed25519)
+
+# امضای خودکار همهٔ feed/*.json پس از هر تغییر — کلید خصوصی فقط در
+# Secret «FEED_SIGNING_KEY» همین مخزن است و هرگز در کد نمی‌آید.
+# کد امضا (sign_feed.py و ads_feed.py) از مخزن اصلی با «کامیت SHA ثابت» و
+# کنترل sha256 گرفته می‌شود — نه از main — تا توکنِ مختص این مخزن حتی اگر
+# کامل لو برود نتواند کد امضا را عوض کند (طرح امنیتی ۱.۱۱.۴۶).
+
+on:
+  push:
+    paths: [ 'feed/**' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    name: Sign feed/*.json and verify against app pinned keys
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout feed repository
+        uses: actions/checkout@v4
+
+      - name: Fetch signing code from main repo at pinned SHA (with sha256 check)
+        run: |
+          mkdir -p scripts tools
+          curl -fsSL "https://raw.githubusercontent.com/ahmaddaneshvar1992-oss/PersianCalendar/a78ff9b662f85dd01a34e33592ae8356ee548402/scripts/sign_feed.py" -o scripts/sign_feed.py
+          curl -fsSL "https://raw.githubusercontent.com/ahmaddaneshvar1992-oss/PersianCalendar/a78ff9b662f85dd01a34e33592ae8356ee548402/tools/ads_feed.py" -o tools/ads_feed.py
+          echo "08f6ebb6131ed009cf20bd72adbd7c10fc77e300d8279a9a284622d328ddd31c  scripts/sign_feed.py" | sha256sum -c -
+          echo "b016d24e9a44b6b01b5b4db05f9ad5d3abf55ccdc606a31f997dd8abbaefda64  tools/ads_feed.py" | sha256sum -c -
+
+      - name: Validate ads feed schema
+        run: python3 tools/ads_feed.py --validate
+
+      - name: Sign all feed/*.json with FEED_SIGNING_KEY
+        env:
+          FEED_SIGNING_KEY: ${{ secrets.FEED_SIGNING_KEY }}
+        run: python3 scripts/sign_feed.py
+
+      - name: Verify signatures against app pinned keys
+        run: |
+          python3 - <<'PY'
+          import base64
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          from pathlib import Path
+
+          # کلیدهای عمومی سنجاق‌شده داخل اپ (FeedSecurity.kt) — امضا باید با
+          # یکی از همین‌ها تأیید شود وگرنه اپ‌ها منبع را fail-closed رد می‌کنند.
+          PINS = [
+              "lpVtz80eClDZSxdm+GmxmBXuu3VN7ObOvjuTpQiQ6HI=",
+              "Z5mIWsYEhgULQ6B3tGimJkkQCUNPN0ipslFBY8uArPw=",
+              "NYSQirsAJEEkNGYq7rQ+umeNNiiKdPODLNQSl2scITU=",
+          ]
+          pubs = [Ed25519PublicKey.from_public_bytes(base64.b64decode(p)) for p in PINS]
+          feed = Path("feed")
+          ok = True
+          for sg in sorted(feed.glob("*.json.sig")):
+              data = (feed / sg.name[:-4]).read_bytes()
+              sig = base64.b64decode(sg.read_bytes())
+              if len(sig) != 64:
+                  print(f"✗ {sg.name}: طول امضا {len(sig)} بایت (باید ۶۴ باشد)")
+                  ok = False
+                  continue
+              good = False
+              for p in pubs:
+                  try:
+                      p.verify(sig, data)
+                      good = True
+                      break
+                  except Exception:
+                      pass
+              print(("✓" if good else "✗") + f" {sg.name}")
+              ok = ok and good
+          if not ok:
+              raise SystemExit("امضای نامعتبر — Secret با کلیدهای اپ هم‌خوان نیست؛ کلید را اصلاح کنید")
+          print("همهٔ امضاها با کلیدهای سنجاق‌شدهٔ اپ تأیید شدند ✓")
+          PY
+
+      - name: Commit updated .sig files
+        run: |
+          git config user.name "feed-sign-bot"
+          git config user.email "feed-sign-bot@users.noreply.github.com"
+          git add feed/*.sig
+          if git diff --cached --quiet; then
+            echo "امضاها بدون تغییر بودند — چیزی برای کامیت نیست"
+          else
+            git commit -m "امضای خودکار خوراک‌ها (Ed25519) — وورکفلوی امضا"
+            git push
+          fi
